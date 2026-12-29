@@ -1,0 +1,315 @@
+MOVIE BOX - TECHNICAL REVERSE ENGINEERING NOTES
+================================================
+Verified live (Dec 2026). Covers H5 web API, encrypted play/v2, CDN rules, and mobile API.
+
+
+1. INFRASTRUCTURE & DOMAINS
+--------------------------
+- H5 BFF base:        https://h5-api.aoneroom.com/wefeed-h5api-bff
+- H5 API origin:      https://h5-api.aoneroom.com   (use for play/v2 + crypto session; moviebox.ph 404s on crypto session)
+- Mirror web hosts:   moviebox.ph (redirects to movieboxhd.net), movieboxhd.net, movie-box.co, movieboxonline.net,
+                      123moviesfree.club, sflix.film, netnaija.film
+- Mirror failover:    pass ?host=<mirror_domain> on H5 BFF requests or change Referer host; track health/latency per host.
+- Media CDNs:         *.hakunaymatata.com (MP4/DASH), image CDN pbcdnw.aoneroom.com
+- Subject identifiers:
+    subjectId   = numeric ID string (e.g. Inception "6391474290696802080")
+    detailPath  = URL slug (e.g. "inception-e1BOR6f19C7") - REQUIRED for /subject/download and captions; get from search/detail.
+    subjectType = 1 movie, 2 TV series (series items may have per-season subjects; check resource.seasons)
+
+
+2. H5 GUEST AUTH & STANDARD ENDPOINTS
+-------------------------------------
+Guest token bootstrap:
+  GET https://h5-api.aoneroom.com/wefeed-h5api-bff/home?host=moviebox.ph
+  Headers: User-Agent (browser UA), Referer: https://moviebox.ph/
+  Token sources (in priority order):
+    - Response header `x-user`: JSON string -> JSON.parse(x-user).token
+    - Response header `set-cookie`: regex token=([^;]+)
+  Usage: `Authorization: Bearer <token>` for catalog/search/detail. Tokens rotate via `x-user` on responses
+  (always capture rotated token). On HTTP 401 or HTTP 400 body containing "invalid token": clear cached token,
+  re-fetch `/home?host=...`, retry once. Clear client cookie jar between BFF calls to avoid stale cookie conflicts.
+
+Working H5 endpoints:
+  POST /wefeed-h5api-bff/subject/search?host=moviebox.ph
+       Body (JSON, NOT query params - query params return empty items):
+       {"keyword": "Inception", "page": 1, "perPage": 20}
+       Optional body field: "subjectType": 1 (movies) / 2 (TV).
+       Response: data.items[] -> title, subjectId, detailPath, subjectType, cover.url, imdbRatingValue.
+       Note: upstream relevance can be noisy for some queries (e.g. music tracks named after films appear first).
+
+  POST /wefeed-h5api-bff/subject/search-suggest?host=<host>
+       Body: {"keyword": "...", "perPage": 10}
+
+  GET  /wefeed-h5api-bff/detail?detailPath=<slug>&host=<host>   (Bearer token)
+       Response: data.subject (metadata, cover, trailer) and/or resource metadata:
+       resource.seasons[].resolutions, source ("fzmovies.cms"), accessStrategy
+       {ruleType, requiredVipLevel, freeEpisodeCount, previewSeconds},
+       adUnlockRequired, watchTimeLimit, unlockEpisodeCount.
+
+  GET  /wefeed-h5api-bff/media-player/get-domain   -> data is a player domain URL string (e.g. https://netfilm.world)
+
+
+3. THE DECOY TRAP (IMPORTANT)
+----------------------------
+- Legacy `GET /wefeed-h5api-bff/subject/play?subjectId=...&se=...&ep=...&detailPath=...` returns HTTP 200, code=0,
+  hasResource=True, with ONE MP4 stream for EVERY movie and EVERY episode:
+      https://macdn.aoneroom.com/other/2026/10/10/80da52722ee7de7a4303290af6783424.mp4
+      size ~ 824,720 bytes, duration = 23s
+  It is an MP4 with valid `ftyp` and responds to Range (206) - checking HTTP status + ftyp alone PASSES on it!
+  Content is a "SERVICE UPDATE / OLD VERSION - SUPPORT ENDING" notice (same URL as subject.trailer.videoAddress.url).
+
+- Sending site-thief headers to `/subject/play` returns HTTP 403 `code=403, msg=PLAY_V2_REQUIRED`.
+  Real streams come from `/subject/play/v2` (encrypted) and `/subject/download`.
+
+Decoy filter (apply defensively to any stream list):
+  - url contains "macdn.aoneroom.com/other/"  -> drop
+  - 0 < duration <= 30 AND (size == 0 OR size < 5_000_000) -> drop (trailer/preview placeholder)
+
+
+4. ENCRYPTED `play/v2` (REAL STREAMS - PRIMARY METHOD)
+------------------------------------------------------
+Protocol: ECDH P-256 -> HKDF-SHA256 keys -> HMAC-SHA256 signed GET -> AES-256-GCM encrypted JSON response.
+
+Base URL: https://h5-api.aoneroom.com
+
+REQUIRED headers on BOTH crypto/session AND play/v2 requests:
+  Cookie: token=                         (literal empty token cookie - anonymous session; do NOT send Authorization Bearer)
+  User-Agent: <consistent browser UA>    (same UA for session negotiation and play request)
+  Origin: https://h5-api.aoneroom.com
+  Referer: https://h5-api.aoneroom.com/movies/<slug>?id=<subjectId>&type=/movie/detail&detailSe=<se or ''>&detailEp=<ep or ''>&lang=en
+  x-client-info: {"timezone":"Asia/Colombo"}
+  x-source:                              (empty string)
+  X-Request-Lang: en
+  Accept: application/json
+
+  CRITICAL: Origin and Referer MUST use https://h5-api.aoneroom.com.
+  Using Origin/Referer https://moviebox.ph flips MP4 streams to vipLocked=True with url="" !
+
+Step A - Session negotiation:
+  1. Generate ECDH P-256 private scalar `priv` (1 <= priv < N), public point = priv * G.
+  2. Encode uncompressed public key: 65 bytes = 0x04 || X(32-byte BE) || Y(32-byte BE) -> base64url WITHOUT padding.
+  3. POST https://h5-api.aoneroom.com/wefeed-h5api-bff/play/crypto/session
+     Content-Type: application/json
+     Body: {"v": 1, "client_public_key": "<b64url_pub>"}
+  4. Response JSON (top-level `crypto` object, code=0, crypto.status="ok"):
+       crypto.kid, crypto.site, crypto.salt, crypto.server_public_key (b64url, 65-byte uncompressed point),
+       crypto.expires_at (epoch), crypto.server_time (epoch seconds)
+  5. Compute shared secret:
+       shared = X_coordinate(ECDH(priv, server_pub)) as 32-byte big-endian bytes
+  6. Derive two 32-byte keys via HKDF-SHA256 (RFC 5869, hash=SHA-256, salt=b64u(crypto.salt)):
+       aes_key  = HKDF(shared, salt, info=b'["wefeed-play",1,"<kid>","<site>"]',      L=32)   (compact JSON, no spaces)
+       sign_key = HKDF(shared, salt, info=b'["wefeed-play-sign",1,"<kid>","<site>"]', L=32)
+     Compute clock offset: offset_ms = (crypto.server_time * 1000) - local_now_ms.
+  7. Cache session per origin until expires_at (keep 30s safety margin). Protect negotiation with an async lock.
+
+Step B - Signed play/v2 request:
+  Endpoint: GET https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/play/v2?<query>
+  Query params:
+    subjectId=<subjectId>&detailPath=<slug>&se=<se>&ep=<ep>&streamSignType=1
+    Optional: supportCodecs[h264]=1, supportCodecs[hevc]=1
+    - Movies: se=0&ep=0 (or omit se/ep). se=1&ep=1 on a movie returns hasResource=False!
+    - Keep movie<->episode fallback: if requested (se,ep) gives hasResource=False, try (0,0) for series or (1,1) for movies.
+    - URL encoding: encodeURIComponent style (leave -_.!~*'() unescaped).
+    - Signing uses the query key/values BEFORE encoding (string values), sorted by key ascending.
+
+  Signature buffer (bytes):
+    b"wefeed-play-sign-v1"
+    + u32_be(param_count)
+    + for each (k, v) sorted by k:  u32_be(len(utf8(k))) + utf8(k) + u32_be(len(utf8(v))) + utf8(v)
+    + lp(kid) + lp(req_id) + lp("1") + lp(ts)
+    where lp(s) = u32_be(len(utf8(s))) + utf8(s), u32_be = 4-byte big-endian uint.
+  Values:
+    req_id = base64url_nopad(16 random bytes)
+    ts     = str(int((now_ms + offset_ms) // 1000))     (integer seconds as string)
+    X-Play-Signature = base64url_nopad( HMAC-SHA256(sign_key, buffer) )
+
+  Extra required headers on GET play/v2:
+    X-Play-Fingerprint: base64url_nopad(compact JSON of:
+        {"v":1,"d":{"h":8,"m":8,"s":[1920,1080],"t":"Asia/Colombo","l":["en-US","en"],"p":"Win32","w":false},
+         "e":{"c":"u","g":"u","a":"u"},"url":<Referer value>,"pId":"ssr-movieboxId"})
+        (Missing/invalid fingerprint -> HTTP 406)
+    X-Play-Key-Id: <kid>
+    X-Play-Request-Id: <req_id>
+    X-Play-Sign-Version: 1
+    X-Play-Timestamp: <ts>
+    X-Play-Signature: <sig>
+
+Step C - Response decryption:
+  Response JSON on success: {"code": 0, "data": {"iv": "<b64url>", "ciphertext": "<b64url>"}}
+  AES-256-GCM:
+    nonce       = b64u_decode(iv)                  (12 bytes)
+    ct_and_tag  = b64u_decode(ciphertext)
+    ciphertext  = ct_and_tag[:-16],  tag = ct_and_tag[-16:]
+    AAD         = utf8('[1,"<kid>","<site>","<req_id>"]')     (compact JSON array)
+    plaintext   = AES_256_GCM_Decrypt(aes_key, nonce, ciphertext, tag, AAD) -> utf8 JSON
+
+  Retry logic: if attempt 1 fails with reason/message in
+    {"KEY_MISSING", "KEY_EXPIRED_OR_NOT_FOUND", "IP_MISMATCH"} (or GCM tag failure),
+    re-negotiate a FRESH session (ignore cache) and retry once.
+
+  Decrypted `data` fields:
+    hasResource (bool), limited (bool), freeNum (e.g. 999 for anonymous)
+    streams[] (MP4):
+      id (str), format ("MP4"), url (str; "" when locked), resolutions (str e.g. "1080" - singular quality),
+      size (str bytes), duration (int seconds), codecName ("h264"/"hevc"),
+      signCookie (str), signHeaderKey (str), vipLocked (bool)
+    dash[]:
+      format "DASH", url (.mpd), resolutions ("1080,720,480"), signHeaderKey ("X-MB-Token"),
+      signCookie ("Edge-Cache-Cookie=..."), vipLocked
+    hls[]: HLS manifests when available.
+  Note: `play/v2` alone sometimes returns only 1080p MP4 for a movie -> combine with `/subject/download` below.
+
+
+5. `/subject/download` (EXTRA MP4 QUALITIES)
+--------------------------------------------
+Endpoint:
+  GET https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/download?subjectId=<sid>&detailPath=<slug>&se=<se>&ep=<ep>
+  (Pass detailPath slug! Without slug, titles like Avatar/Breaking Bad can return 0 downloads.)
+
+Required special headers (RAW BYTES - trailing byte is 0xA0 non-breaking space, do NOT strip!):
+  b"x-fetc-url":    b"h5sec\xa0"
+  b"x-fetch-thief": b"everyday\xa0"
+Plus: browser User-Agent, Accept: application/json, Referer: <watch page URL>.
+In Python httpx pass headers as list of byte tuples: [(b"user-agent", b"..."), ..., (b"x-fetch-thief", b"everyday\xa0")].
+No Bearer token needed.
+
+Response: data.downloads[]:
+  id, format ("MP4"), resolution (SINGULAR int/string e.g. 360 - map to "resolutions"!), size, duration,
+  codecName, url, vipLocked.
+
+Complementary behavior with play/v2 (verified):
+  - Inception:  play/v2 gives 1080p (2.3 GB); /subject/download gives 360p (741 MB) + 480p (847 MB) with URLs,
+                while its 1080p/2160p entries are vipLocked with url="".
+  - TV S1E1:    play/v2 gave 360/480/720/1080 all unlocked, while /subject/download locked 1080p.
+Strategy: run both concurrently, keep only items with non-empty url and not vipLocked and not decoy,
+deduplicate by resolution (prefer play/v2 entry on tie, e.g. same id). For identical resolution + id, URLs/sizes match.
+
+
+6. MEDIA CDN RULES (*.hakunaymatata.com) - WHY 429/403/428 HAPPEN
+-----------------------------------------------------------------
+Hosts observed:
+  bcdnxw5.hakunaymatata.com   (play/v2 MP4s: /bt/...mp4 or /tran-audio/...mp4)
+  bcdnw.hakunaymatata.com     (download MP4s: /bt/...mp4)
+  sbcdnw2.hakunaymatata.com   (DASH: /dash/.../index_web.mpd)
+  bcdn.hakunaymatata.com      (alternate host - stricter checks)
+
+MANDATORY headers for direct MP4 download/streaming (both play/v2 and /subject/download URLs):
+  User-Agent: okhttp/4.12.0
+  Referer: https://sportslive.wine
+
+What FAILS:
+  - Browser UA ("Mozilla/5.0 ... Chrome/...") -> HTTP 429 (nginx HTML page, 587 bytes)
+  - `okhttp/4.12.0` with `Referer: https://moviebox.ph/` or NO Referer -> HTTP 429 (185-byte nginx body) on bcdnxw5/bcdnw
+  - `okhttp/4.12.0` on `bcdn.hakunaymatata.com` with wrong/missing Referer -> HTTP 403 (207B) or 428 Precondition Required
+  - Dalvik, Lavf/ffmpeg, ExoPlayer UAs without the magic Referer -> 429
+
+Working behavior with the mandatory headers:
+  - `GET` full stream -> HTTP 200, `Content-Length` = full file size.
+  - `GET` with `Range: bytes=0-1023` -> HTTP 206, `Content-Range: bytes 0-1023/<total_size>`.
+  - Arbitrary mid-file `Range` works (seekable). MP4s are faststart (`ftyp` + `moov` near byte 0, `mdat` follows).
+  - Observed throughput ~4.6 MB/s single connection.
+
+Per-stream sign headers (when present):
+  If `signHeaderKey` and `signCookie` are non-empty, send HTTP header `<signHeaderKey>: <signCookie>` on media requests.
+  DASH example: `X-MB-Token: Edge-Cache-Cookie=urlprefix=<b64url>:sign=<hex>:t=<expiry_epoch>`
+  (This cookie token format can also be sent as `Cookie:` header or decoded via `urlprefix` to find the manifest path.)
+
+Signed URL expiry:
+  MP4 query has `?sign=<md5_hex>&t=<epoch_seconds>`; `t` is expiry. Cache resolved stream payloads briefly (~30s)
+  and re-resolve on unexpected 403/429. Do not move query strings across different paths.
+
+
+7. SUBTITLES / CAPTIONS
+-----------------------
+Endpoint:
+  GET https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/caption?format=<format>&id=<stream_id>&subjectId=<sid>&detailPath=<slug>
+  Params:
+    format      = stream's `format` ("MP4")
+    id          = stream's `id` (pick a real playable MP4 stream, e.g. highest resolution; one stream ID returns all languages)
+    subjectId   = subject ID
+    detailPath  = slug
+  Headers (works anonymous): `Cookie: token=`, browser UA, `Referer: https://h5-api.aoneroom.com/movies/<slug>`,
+    `x-client-info: {"timezone":"Asia/Colombo"}`, `x-source: `.
+  (Also works via Bearer BFF request on mirrors.)
+
+  Response: data.captions[] -> [{lan: "en", lanName: "English", url: "https://..."}, ...] (14-18 languages typical).
+
+Subtitle file download:
+  - `url` points to an SRT file (sometimes on CDN host) -> fetch with `User-Agent: okhttp/4.12.0` + `Referer: https://sportslive.wine`.
+  - SRT has UTF-8 BOM (`\ufeff`) and CRLF line endings. Strip BOM (`lstrip("\ufeff")`) before parsing index numbers
+    or converting SRT -> VTT (`WEBVTT` header, replace `,` with `.` in timestamps `HH:MM:SS,mmm` -> `HH:MM:SS.mmm`).
+
+Caption pitfalls:
+  - Mobile `/subject-api/resource` returns items with negative `resourceId`; `get-ext-captions` rejects them
+    with HTTP 400 `msg=invalid resource id`. Use H5 `/subject/caption` with stream `id` instead.
+
+
+8. MOBILE APP API (HMAC-MD5 SIGNED) - WORKS FOR AUTH/SEARCH/METADATA
+-------------------------------------------------------------------
+Useful for fallback metadata; NOT needed for H5 play/v2 streams.
+Hosts: https://api.inmoviebox.com, https://api3.aoneroom.com, https://apig.inmoviebox.com
+Path prefix: `/wefeed-mobile-bff` (e.g. `/wefeed-mobile-bff/subject-api/get?subjectId=...`).
+
+Signing (verified live):
+  Secret key bytes = base64.b64decode("76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O")
+                   = base64.b64decode(base64.b64decode("NzZpUmwwN3MweFNOOWpxbUVXQXQ3OUVCSlp1bElRSXNWNjRGWnIyTw=="))
+  Alt secret b64:    "WHFuMm5uTzQxL0w5Mm8xaXVYaFNMSFRiWHZZNFo1Wlo2Mm04bVNMQQ=="
+
+  Canonical string (joined by "\n"):
+    [0] HTTP method uppercase ("GET"/"POST")
+    [1] "application/json"
+    [2] "application/json"
+    [3] body byte length as string (or "" if empty body)
+    [4] timestamp in milliseconds as string (ts_ms)
+    [5] md5_hex(raw_body_bytes[:102400]) (or "" if empty body)
+    [6] URL path + ("?" + query_string_sorted_by_key if query else "")
+        Query sorting: split on "&", split each on first "=", sort pairs by key, join "k=v" with "&".
+
+  Headers:
+    x-tr-signature:   "{ts_ms}|2|{base64(hmac_md5(key, canonical))}"
+    x-client-token:   "{ts_ms},{md5_hex(str(ts_ms)[::-1].encode())}"
+    x-client-info:    JSON (compact ok) with package_name ("com.community.mbox.in" or "com.community.oneroom"),
+                      version_name ("4.0.03.0920.03" or "4.0.02"), version_code (50020130 or 50020126),
+                      os: "android", os_version: "14", device_id (32-hex stable per install), gaid,
+                      brand: "Google", model: "Pixel 8", system_language: "en", net: "NETWORK_WIFI",
+                      region: "IN", timezone: "Asia/Calcutta", sp_code: ""
+    x-client-status:  "0"
+    Content-Type:     application/json
+    User-Agent:       com.community.mbox.in/50020130 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)
+    Authorization:    Bearer <token> (omit on login/bootstrap)
+
+  IMPORTANT: send exact body bytes that were hashed (`content=body_str.encode("utf-8")`), not re-serialized JSON.
+
+Tokens:
+  - Visitor login: POST .../user-api/visitor-login with body `{}` -> code=0, data token JWT (~161 chars).
+  - Or bootstrap GET (signed):
+      https://apig.inmoviebox.com/wefeed-mobile-bff/tab/ranking-list?tabId=0&categoryType=4516404531735022304&page=1&perPage=1
+      -> response header `x-user` JSON contains token.
+  - On response code 441 or HTTP 401: re-login and retry.
+
+Working mobile endpoints (with signing):
+  - GET  /wefeed-mobile-bff/subject-api/search
+  - GET  /wefeed-mobile-bff/subject-api/get?subjectId=<sid>   (mobile items use detailUrl/playUrl, often lack detailPath)
+
+Mobile pitfalls (why not used for streams):
+  - Mobile `play-info` for anonymous users also returns trailer placeholders (filter duration<=30s & size<5MB).
+  - `/wefeed-mobile-bff/ugc/video/first-by-subject?subjectId=...` returned `ugcVideoId: "0"`, `belongToCollection: null`
+    for Inception and Breaking Bad - UGC path is a dead end.
+
+
+9. IMPLEMENTATION CHECKLIST / BEST PRACTICES
+-------------------------------------------
+- Resolve streams:
+    1) Call play/v2 (anonymous crypto session, Origin/Referer = https://h5-api.aoneroom.com, Cookie: token=).
+    2) Call /subject/download concurrently with raw `x-fetc-url`/`x-fetch-thief` \xa0 headers.
+    3) Normalize download `resolution` -> `resolutions`, merge playable non-decoy URLs, dedupe by resolution.
+    4) Fallback (se,ep) <-> (0,0)/(1,1) when hasResource is False; report requested_se/requested_ep and resolved se/ep.
+- Download / proxy MP4: ALWAYS use `User-Agent: okhttp/4.12.0` and `Referer: https://sportslive.wine` (+ sign headers if any),
+  forward client `Range` header and pass back `Content-Range`, `Content-Length`, `Accept-Ranges`, status 200/206.
+  Use `Accept-Encoding: identity` on media fetches so byte ranges stay byte-exact.
+- External downloaders (aria2c, curl, IDM) work with those same two headers:
+    curl -L -A "okhttp/4.12.0" -H "Referer: https://sportslive.wine" -o movie.mp4 "<url>"
+- Cache stream results with short TTL (~30s) so signed URLs don't expire mid-session; cache crypto sessions until
+  expires_at - 30s; cache guest Bearer tokens per host and update from `x-user`.
+- Dependencies for core (no FastAPI): `httpx`, `pycryptodome` (AES-GCM), stdlib `hashlib/hmac/base64/secrets/struct`
+  (P-256 ECDH can be pure-Python bigint math: ~256 point doublings/additions, a few ms per session).
